@@ -91,12 +91,114 @@ La carpeta `data/` (base de datos y archivos Parquet) existe solo en el computad
 │   └── 04_consultas_coyuntura.sql <- consultas del Hito 3 (7 y 8)
 ├── figuras/                       <- gráficos generados por los scripts (01 a 13; 13 = dashboard)
 ├── resultados/                    <- salidas de los scripts (.txt) y pronósticos, métricas y proyección (.csv)
+├── PowerBi/
+│   └── PowerBI.pbix               <- dashboard interactivo en Power BI (5 páginas)
 └── data/                          <- base local (no se sube a GitHub)
 ```
 
 El proyecto parte del kit de inicio del curso. Sobre el kit se agregaron: el catálogo propio de series, la fuente externa GPR (`extraccion.py` y `carga_db.py`), el tema Fiscal en el esquema, las consultas propias y los scripts de preparación, análisis, modelos, evaluación, proyección y dashboard.
 
-## 6. Catálogo de series
+## 6. Guía del código
+
+Esta sección acompaña la lectura del código en VSCode. Cada script empieza con un comentario que lista sus bloques, y dentro del archivo cada bloque se marca con `# Bloque N:` seguido de la decisión que toma y por qué. Los scripts se ejecutan en el orden de la sección 4: cada uno usa lo que guardó el anterior.
+
+### 6.1. Flujo de los datos
+
+```
+APIs (BCCh, FRED) + Excel GPR
+        │  extraccion.py  (descarga)      config.py  (catálogo de series)
+        ▼
+data/coyuntura.db  ← carga_db.py + sql/01_esquema.sql   (base SQL: temas, series, observaciones)
+        │  sql/03_consultas_proyecto.sql  (consultas 1 a 6: diario a mensual, diferencial, etc.)
+        ▼
+preparacion.py  →  data/base_mensual.parquet   (período común 2012-01 a 2026-09, sin vacíos)
+                   data/mensual_completa.parquet (toda la historia, solo para contexto)
+        │
+        ├── coyuntura.py   (+ sql/04_consultas_coyuntura.sql)  →  figuras 01-07
+        ├── relaciones.py                                      →  figuras 08-09
+        ├── modelos.py     (usa predictores.py)                →  figura 10
+        ├── evaluacion.py  (usa predictores.py)                →  figura 11 + resultados/*.csv
+        └── proyeccion.py  (usa predictores.py)                →  figura 12 + resultados/proyeccion.csv
+                    │
+                    ▼
+            dashboard.py  (base SQL + resultados/*.csv)  →  figura 13
+```
+
+### 6.2. Qué hace cada archivo
+
+**`config.py`: catálogo y rutas.** No calcula nada. Define las rutas del proyecto (`RAIZ`, `RUTA_DB`, `RUTA_SQL`, `RUTA_DATOS`), lee las credenciales desde `.env` y guarda el catálogo de las 17 series en tres listas (`SERIES_BCCH`, `SERIES_FRED`, `SERIES_OTRAS`), cada serie con su código, nombre, frecuencia, unidad y tema. Sobre cada serie hay un comentario con el mecanismo económico y el signo esperado. Para agregar o cambiar una serie basta con editar este archivo.
+
+**`extraccion.py`: descarga desde las APIs.** Tiene una función por fuente (`extraer_serie_bcch`, `extraer_serie_fred`, `extraer_serie_gpr`), y todas devuelven la misma tabla (`fecha`, `valor`). `extraer_todo` recorre el catálogo: si una serie falla, informa `[ERROR]` con el motivo y sigue con las demás, para que un código equivocado no detenga la carga completa. `enmascarar` oculta las claves en los mensajes de error, para que nunca aparezcan en la terminal. El GPR no tiene API: se lee directamente desde el Excel público de los autores.
+
+**`carga_db.py`: base de datos.** Crea la base SQLite ejecutando `sql/01_esquema.sql`, registra el catálogo en la tabla `series` y guarda las observaciones. La opción `--hasta` fija la fecha de corte, para que todos los integrantes obtengan la misma base aunque la carguen en días distintos. Su función `obtener_engine` es la que usan los demás scripts para conectarse.
+
+**`preparacion.py`: base mensual lista para analizar.**
+- *Bloque 1.* Lee la base ya llevada a mensual en SQL (consulta 3) y el diferencial de tasas (consulta 6), y la pasa a formato ancho: una columna por serie. Los datos fiscales se usan desde 2012.
+- *Bloque 2.* Diagnóstico de cada serie: primer dato, último dato y huecos internos (sección 10).
+- *Bloque 3.* Revisa cambios de base en los índices: grafica el nivel y la variación mensual, y marca variaciones mayores a ±15%.
+- *Bloque 4.* Recorta al período común y rellena huecos de hasta 2 meses con el último dato conocido. No interpola, para no usar información futura.
+- *Bloque 5.* Verifica que todas las series empiecen y terminen en el mismo mes, sin vacíos. Si algo falla, el programa se detiene y no guarda nada, para que nunca llegue a los modelos una base defectuosa.
+- *Bloque 6.* Guarda las dos bases en Parquet.
+
+**`coyuntura.py`: diagnóstico de coyuntura (figuras 01 a 07).** Lee desde SQL (consultas 3, 4, 6, 7 y 8).
+- *Bloque 2.* El dólar frente a su historia: promedio, percentil, rango de 12 meses y alzas en tres episodios (estallido social, pandemia, intervención del BCCh en 2022).
+- *Bloque 3.* Dólar nominal frente al tipo de cambio real (TCR = dólar × IPC EE.UU. / IPC Chile, base 2018 = 100). Separa cuánto del alza se debe solo a la mayor inflación de Chile.
+- *Bloque 4.* Variación en 12 meses y volatilidad (desviación estándar de la variación mensual en 12 meses).
+- *Bloque 5.* Indicadores de contexto con su signo esperado. La balanza y la IED se muestran también en suma de 12 meses, porque mes a mes son muy irregulares.
+- *Bloque 6.* Estacionalidad con `seasonal_decompose` y STL. El efecto calendario del dólar es menor que su movimiento típico de un mes, así que no se desestacionaliza. El del Imacec es grande, así que sí.
+- *Bloque 7.* Cuenta corriente en su frecuencia trimestral, solo como contexto.
+
+**`relaciones.py`: qué se mueve con el dólar y qué lo anticipa (figuras 08 y 09).**
+- *Bloque 1.* Lleva todas las series a variaciones, para evitar correlaciones espurias entre series que crecen en el tiempo: log-diferencias para precios e índices, diferencias para tasas, niveles para flujos en millones de USD.
+- *Bloque 2.* Correlación del dólar en t con cada variable en t−k, para k de 0 a 12. Umbral de significancia: 2/√n.
+- *Bloques 3 y 4.* Gráfico del mismo mes (¿se cumplen los signos del Hito 1?) y mapa de calor variable × rezago.
+- *Bloque 5.* Resumen: qué variables anticipan al dólar con el signo esperado. Advierte que, con 156 pruebas, se esperan unas 8 significativas por azar. Por eso las candidatas pasan a dos caminos (MCO y Lasso) y la decisión final la toma la evaluación fuera de muestra.
+
+**`predictores.py`: transformaciones compartidas.** Contiene las transformaciones y matrices de predictores que usan `modelos.py`, `evaluacion.py` y `proyeccion.py`. Al estar en un solo archivo, los tres scripts usan exactamente las mismas variables. Solo entran rezagos (t−1, t−2, …), porque para pronosticar un mes solo puede usarse información de meses anteriores.
+- `VARIABLES_MCO`: camino econométrico, con 4 predictores elegidos por teoría y por `relaciones.py` (dólar t−1, balanza t−1, cobre t−1, bono a 10 años t−6).
+- `matriz_lasso`: camino de ciencia de datos, con 14 variables × 6 rezagos = 84 predictores.
+
+**`modelos.py`: especificación con la muestra de entrenamiento (figura 10).** Todas las decisiones se toman solo con 2012-2021, para no usar información del período de evaluación.
+- *Bloque 2.* Test ADF: el dólar en nivel no es estacionario (p = 0,797) y su variación sí. Por eso se modela la variación mensual.
+- *Bloque 3.* ACF y PACF: casi toda la autocorrelación está dentro de la banda, o sea, el dólar tiene poca memoria.
+- *Bloque 4.* ARIMA con p y q de 0 a 2, elegido por AIC (AR(1)) y por BIC (solo la media), con diagnóstico de Ljung-Box.
+- *Bloque 5.* MCO con errores HAC de Newey-West con 12 rezagos, que corrigen la autocorrelación y la heterocedasticidad para no confiar en p-values inflados.
+- *Bloque 6.* Lasso con validación cruzada temporal (`TimeSeriesSplit`, 5 particiones) y una grilla de 50 valores de λ. La estandarización va dentro de un `Pipeline`, para no usar la media ni la varianza del futuro.
+
+**`evaluacion.py`: evaluación fuera de muestra (figura 11).**
+- *Bloque 2.* Walk-forward con ventana expansiva: para cada mes de 2022-01 a 2026-09, cada modelo se re-estima solo con los meses anteriores y pronostica el mes siguiente. Así cada pronóstico se hace como si estuviéramos en ese momento. Lasso vuelve a elegir λ en cada mes.
+- *Bloque 3.* RMSE, MAE, R² fuera de muestra frente al paseo aleatorio y test de Clark-West, que mide si la mejora es significativa corrigiendo el ruido de estimar parámetros.
+- *Bloque 4.* RMSE relativo por subperíodo (2022, 2023-2024, 2025-2026), para ver si algún modelo gana solo en un tramo.
+- *Bloque 6.* Guarda pronósticos y métricas en `resultados/`.
+
+**`proyeccion.py`: proyección a 24 meses (figura 12).** Usa el resultado de `evaluacion.py`: como ningún modelo supera de forma significativa al paseo aleatorio, la proyección central es un ARIMA(0,1,0) sobre el log del dólar, estimado con toda la muestra.
+- *Bloque 2.* Proyección central y bandas de 80% y 95%. Se usa el logaritmo para que las bandas sean porcentuales y el dólar proyectado nunca sea negativo.
+- *Bloque 3.* Escenario alternativo con la deriva histórica (+0,36% mensual).
+- *Bloque 4.* Señal de Lasso para el mes siguiente, solo como referencia. No se extiende a 24 meses, porque para eso habría que pronosticar también todos sus predictores.
+- *Bloque 6.* Guarda la proyección en `resultados/proyeccion.csv`.
+
+**`dashboard.py`: dashboard (figura 13).** Lee la historia del dólar directamente desde la base SQL (consulta 8), y los pronósticos y métricas desde `resultados/`, que generan `evaluacion.py` y `proyeccion.py`. No hay archivos editados a mano. Arma cuatro paneles: historia con el último dato destacado y la proyección con bandas, variación en 12 meses, pronóstico de Lasso frente al paseo aleatorio, y tabla de métricas.
+
+### 6.3. Dónde está cada decisión
+
+| Decisión | Archivo y bloque | Por qué |
+|:---|:---|:---|
+| Fecha de corte 30-09-2026 | `carga_db.py` (`--hasta`) | Misma base para todos los integrantes |
+| Diario a mensual con promedio del mes | `sql/03_consultas_proyecto.sql`, consulta 3 | Representa el nivel típico del mes |
+| Período común 2012-01 a 2026-09 | `preparacion.py`, bloques 4 y 5 | Todas las series con dato en todos los meses |
+| Rellenar con `ffill` hasta 2 meses, sin interpolar | `preparacion.py`, bloque 4 | Interpolar usa el dato futuro |
+| No desestacionalizar el dólar, sí el Imacec | `coyuntura.py`, bloque 6 | Efecto calendario del dólar menor que su movimiento típico |
+| Modelar la variación y no el nivel | `modelos.py`, bloque 2 | ADF: nivel no estacionario; evitar regresión espuria |
+| Solo predictores rezagados | `predictores.py` | Pronosticar solo con información disponible |
+| Predictores del MCO | `relaciones.py`, bloque 5, y `predictores.py` | Anticipan al dólar con el signo esperado |
+| Rezagos 1 a 6 en Lasso | `predictores.py` (`matriz_lasso`) | Medio año de historia por variable, como en U4-03 |
+| λ de Lasso por validación temporal | `modelos.py`, bloque 6 | No validar con datos anteriores a los de entrenamiento |
+| Errores HAC con 12 rezagos | `modelos.py`, bloque 5 | Un año de autocorrelación posible en datos mensuales |
+| Entrenamiento 2012-2021, evaluación 2022-2026 | `modelos.py` y `evaluacion.py` (`FIN_ENTRENAMIENTO`) | La evaluación nunca se usa para elegir modelos |
+| Walk-forward con ventana expansiva | `evaluacion.py`, bloque 2 | Cada pronóstico usa solo el pasado |
+| Proyección central = paseo aleatorio | `proyeccion.py`, bloque 2 | Ningún modelo le gana de forma significativa |
+
+## 7. Catálogo de series
 
 Signo esperado sobre el dólar: (+) deprecia el peso; (−) aprecia el peso.
 
@@ -126,7 +228,7 @@ Notas:
 - Los datos fiscales provienen de la Dipres y se descargan desde la base del Banco Central, por lo que no requieren una fuente adicional.
 - El GPR se descarga directamente desde el archivo público de los autores: https://www.matteoiacoviello.com/gpr.htm
 
-## 7. Base de datos
+## 8. Base de datos
 
 Base SQLite (`data/coyuntura.db`) con tres tablas relacionadas, definidas en `sql/01_esquema.sql`:
 
@@ -138,7 +240,7 @@ Base SQLite (`data/coyuntura.db`) con tres tablas relacionadas, definidas en `sq
 
 La llave primaria de `observaciones` impide que una serie tenga dos valores en la misma fecha. La base guarda los datos tal como vienen de las APIs; las transformaciones se hacen en las consultas y en los scripts, sin modificar los datos originales.
 
-## 8. Consultas SQL
+## 9. Consultas SQL
 
 Archivo `sql/03_consultas_proyecto.sql` (Hito 2):
 
@@ -160,7 +262,7 @@ Archivo `sql/04_consultas_coyuntura.sql` (Hito 3):
 
 Las funciones de ventana se calculan dentro de cada serie (`PARTITION BY`) y en orden temporal (`ORDER BY`), sobre series ya llevadas a frecuencia mensual. `LAG(valor, 12)` retrocede 12 filas, no 12 meses: el resultado es correcto solo si la serie no tiene meses faltantes (lo revisa la consulta 2).
 
-## 9. Decisiones de procesamiento
+## 10. Decisiones de procesamiento
 
 - **Manejo de errores en la carga.** Si una serie falla (código equivocado o API caída), `carga_db.py` informa `[ERROR]` con el motivo y continúa con las demás. Hay que contar los `[OK]`.
 - **Datos faltantes en la descarga.** Los días sin dato (fines de semana y feriados en las series diarias) no se guardan en la base.
@@ -173,7 +275,7 @@ Las funciones de ventana se calculan dentro de cada serie (`PARTITION BY`) y en 
 - **Estacionalidad.** `coyuntura.py` la revisa con descomposición clásica y STL (U2-04): el dólar no tiene estacionalidad relevante (±1,4%); el Imacec sí. Los modelos usan el Imacec en variación de 12 meses, que elimina la estacionalidad.
 - **Variables en variaciones.** Los modelos usan variaciones (log-diferencias para precios e índices; diferencias para tasas; niveles para flujos en millones de USD), porque el dólar en nivel no es estacionario (ADF, p = 0,797) y una regresión entre series en nivel puede ser espuria (U2-05).
 
-## 10. Metodología y resultados del Hito 3
+## 11. Metodología y resultados del Hito 3
 
 **Separación de la muestra.** Entrenamiento 2012-02 a 2021-12 (119 meses) para elegir los modelos; evaluación 2022-01 a 2026-09 (57 meses), que los modelos no ven al elegirse.
 
@@ -204,9 +306,11 @@ Lasso es el único modelo que mejora al paseo aleatorio, pero la mejora no es si
 
 **Dashboard (`dashboard.py`).** Figura 13: dólar con su historia y el último dato destacado, variación en 12 meses, pronósticos fuera de muestra frente al paseo aleatorio, tabla de métricas y proyección con bandas de 80% y 95%. La historia del dólar se lee directamente de la base SQL (consulta 8).
 
+**Dashboard en Power BI (`PowerBi/PowerBI.pbix`).** Versión interactiva del monitor, en 5 páginas: (1) Resumen, con tarjetas, historia y proyección con bandas de 80% y 95%, y semáforo de determinantes; (2) Coyuntura, con la variación en 12 meses, el dólar nominal frente al real y un selector de indicadores en nivel o variación; (3) Contexto, con cada indicador frente a su historia, la volatilidad del dólar y la inversión extranjera directa; (4) Determinantes, con el mapa de calor de correlaciones por rezago; (5) Evaluación y proyección, con los pronósticos fuera de muestra, la tabla de métricas (recalculable por años) y la proyección. Lee `data/mensual_completa.parquet` y los archivos de `resultados/`, por lo que muestra las mismas cifras que los scripts. Las consultas apuntan a la carpeta local de quien lo armó: para actualizar los datos en otro computador, cambiar la ruta en *Transformar datos*.
+
 **Reproducibilidad.** El pipeline completo se ejecutó en macOS y en Windows con la misma fecha de corte y entregó cifras idénticas.
 
-## 11. Limitaciones
+## 12. Limitaciones
 
 - **Valores nominales.** Los ingresos y gastos fiscales están en millones de pesos nominales y no entran a los modelos.
 - **Rezago de publicación.** La cuenta corriente y los datos fiscales se publican con meses de atraso respecto del dólar. Los modelos usan solo predictores rezagados, pero no reconstruyen la información disponible en cada fecha de publicación.
